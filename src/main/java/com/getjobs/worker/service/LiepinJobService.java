@@ -98,7 +98,7 @@ public class LiepinJobService implements JobPlatformService {
             liepin.setShouldStopCallback(this::shouldStop);
 
             // 必须跑在 Playwright 专用线程上，否则会和后台登录监控并发操作同一条连接
-            int deliveredCount = playwrightManager.callOnPlaywright(liepin::execute);
+            int deliveredCount = playwrightManager.runDelivery("猎聘", liepin::execute);
 
             if (shouldStop) {
                 progressCallback.accept(JobProgressMessage.info(PLATFORM, "任务已停止，已确认 " + deliveredCount + " 个"));
@@ -119,6 +119,16 @@ public class LiepinJobService implements JobPlatformService {
                 playwrightManager.resumeLiepinMonitoring();
             } catch (Exception ignored) {}
         }
+    }
+
+    public String inspectSearch() {
+        if (!playwrightManager.isLoggedIn(PLATFORM)) throw new IllegalStateException("请先登录猎聘");
+        Liepin worker = liepinProvider.getObject();
+        worker.setConfig(configService.getLiepinConfig());
+        return playwrightManager.runDelivery("猎聘搜索检查", () -> {
+            worker.setPage(playwrightManager.getLiepinPage());
+            return worker.inspectSearch();
+        });
     }
 
     @Override

@@ -1,5 +1,6 @@
 package com.getjobs.worker.boss;
 
+import com.getjobs.application.service.AiService;
 import com.getjobs.application.service.BossService;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.PlaywrightUtil;
@@ -13,6 +14,59 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class BossRepeatChatTest {
+    @Test
+    void generatesAiMessageBeforeOpeningChat() throws Exception {
+        BossService service = mock(BossService.class);
+        AiService aiService = mock(AiService.class);
+        when(aiService.sendRequest(anyString())).thenReturn("您好，想进一步了解这个岗位。");
+        Boss boss = new Boss(service, aiService, null);
+        BossConfig config = new BossConfig();
+        config.setEnableAI(true);
+        config.setSayHi("默认招呼语");
+        boss.setConfig(config);
+        Page listing = mock(Page.class);
+        Page detail = mock(Page.class);
+        when(detail.url()).thenReturn("https://www.zhipin.com/job_detail/example.html");
+        BrowserContext context = mock(BrowserContext.class);
+        Locator more = mock(Locator.class);
+        Locator button = mock(Locator.class);
+        Locator input = mock(Locator.class);
+        Locator send = mock(Locator.class);
+        when(listing.locator(anyString())).thenReturn(more);
+        when(more.count()).thenReturn(1);
+        when(more.first()).thenReturn(more);
+        when(more.getAttribute("href")).thenReturn("/job_detail/test.html");
+        when(listing.context()).thenReturn(context);
+        when(context.newPage()).thenReturn(detail);
+        when(detail.locator("a.btn-startchat, a.op-btn-chat")).thenReturn(button);
+        when(button.count()).thenReturn(1);
+        when(button.first()).thenReturn(button);
+        when(button.textContent()).thenReturn("立即沟通");
+        when(detail.locator(BossChatNavigator.INPUT)).thenReturn(input);
+        when(input.count()).thenReturn(1);
+        when(input.first()).thenReturn(input);
+        when(input.isVisible()).thenReturn(true);
+        when(input.evaluate(anyString())).thenReturn("textarea");
+        when(detail.locator("div.send-message, button[type='send'].btn-send, button.btn-send")).thenReturn(send);
+        when(send.count()).thenReturn(1);
+        when(send.first()).thenReturn(send);
+        boss.setPage(listing);
+        Job job = new Job();
+        job.setJobInfo("岗位要求");
+        var submission = Boss.class.getDeclaredMethod("resumeSubmission", String.class, Job.class);
+        submission.setAccessible(true);
+        try (var ignored = mockStatic(PlaywrightUtil.class);
+             var navigators = mockConstruction(BossChatNavigator.class, (navigator, construction) -> {
+                 when(navigator.open(any(), anyBoolean(), anyBoolean(), any(), anyLong())).thenAnswer(invocation -> {
+                     verify(aiService).sendRequest(anyString());
+                     return new BossChatNavigator.Chat(detail, input, false);
+                 });
+             })) {
+            assertEquals(true, submission.invoke(boss, "AI产品经理", job));
+        }
+        verify(input).fill("您好，想进一步了解这个岗位。");
+    }
+
     @ParameterizedTest
     @CsvSource({"立即沟通,false,true,false", "立即沟通,true,true,false", "继续沟通,false,false,false", "继续沟通,true,true,false", "立即沟通,,true,false", "继续沟通,,false,false", "已关闭,true,false,false", "继续沟通,true,false,true"})
     void sendsOnlyWhenButtonAndSwitchAllow(String text, Boolean enabled, boolean expected, boolean emptyMessages) throws Exception {
@@ -26,6 +80,7 @@ class BossRepeatChatTest {
         boss.setConfig(config);
         Page listing = mock(Page.class);
         Page detail = mock(Page.class);
+        when(detail.url()).thenReturn("https://www.zhipin.com/job_detail/example.html");
         BrowserContext context = mock(BrowserContext.class);
         Locator more = mock(Locator.class);
         Locator button = mock(Locator.class);
@@ -62,11 +117,11 @@ class BossRepeatChatTest {
                  });
              })) {
             assertEquals(expected, submission.invoke(boss, "Java", job));
+            verify(navigators.constructed().getFirst()).close();
         }
         verify(button, times(expected ? 1 : 0)).click();
         verify(input, times(expected ? 1 : 0)).fill("继续沟通".equals(text) ? "自定义跟进消息" : config.getSayHi());
         verify(send, times(expected ? 1 : 0)).click();
-        verify(detail).close();
     }
 
     @Test

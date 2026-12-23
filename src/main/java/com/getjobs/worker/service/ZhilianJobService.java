@@ -98,7 +98,7 @@ public class ZhilianJobService implements JobPlatformService {
             zhilian.prepare();
 
             // 必须跑在 Playwright 专用线程上，否则会和后台登录监控并发操作同一条连接
-            int deliveredCount = playwrightManager.callOnPlaywright(zhilian::execute);
+            int deliveredCount = playwrightManager.runDelivery("智联招聘", zhilian::execute);
 
             if (shouldStop) {
                 progressCallback.accept(JobProgressMessage.info(PLATFORM, "任务已停止，已确认 " + deliveredCount + " 个"));

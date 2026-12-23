@@ -1,6 +1,8 @@
 package com.getjobs.application.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.getjobs.application.entity.BossConfigEntity;
+import com.getjobs.application.service.BossService;
 import com.getjobs.application.service.CookieService;
 import com.getjobs.worker.dto.JobProgressMessage;
 import com.getjobs.worker.manager.PlaywrightManager;
@@ -36,8 +38,10 @@ public class BossController {
     private final BossJobService bossJobService;
     private final PlaywrightManager playwrightManager;
     private final CookieService cookieService;
+    private final BossService bossService;
 
     private final List<SseEmitter> bossProgressEmitters = new CopyOnWriteArrayList<>();
+    private volatile JobProgressMessage lastProgress;
 
     /** SSE - Boss投递任务进度推送 */
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -60,6 +64,10 @@ public class BossController {
 
         try {
             emitter.send(SseEmitter.event().name("connected").data(Map.of("message", "已连接到Boss投递进度推送")));
+            JobProgressMessage snapshot = lastProgress;
+            if (snapshot != null) {
+                emitter.send(SseEmitter.event().name("progress").data(objectMapper.writeValueAsString(snapshot)));
+            }
         } catch (IOException e) {
             log.error("发送SSE连接消息失败", e);
         }
@@ -69,30 +77,32 @@ public class BossController {
     /** POST - 启动Boss投递任务 */
     @PostMapping("/execute")
     public ResponseEntity<Map<String, Object>> executeBoss() {
-        if (bossJobService.isRunning()) {
-            return ResponseEntity.ok(Map.of(
-                    "status", "already_running",
-                    "message", "Boss投递任务已在运行中"
-            ));
-        }
-
-        CompletableFuture.runAsync(() -> bossJobService.executeDelivery(this::sendBossProgress));
-
-        return ResponseEntity.ok(Map.of(
-                "status", "started",
-                "message", "Boss投递任务已启动"
-        ));
+        return startBoss(false);
     }
 
     /** POST - 启动Boss投递任务（前端使用的接口）*/
     @PostMapping("/start")
-    public ResponseEntity<Map<String, Object>> startBoss() {
+    public ResponseEntity<Map<String, Object>> startBoss(
+            @RequestParam(name = "background", defaultValue = "false") boolean background) {
         Map<String, Object> response = new HashMap<>();
         try {
             if (!playwrightManager.isLoggedIn("boss")) {
                 response.put("success", false);
                 response.put("message", "请先登录Boss直聘");
                 response.put("status", "not_logged_in");
+                return ResponseEntity.badRequest().body(response);
+            }
+            BossConfigEntity config = bossService.getFirstConfig();
+            if (config == null || bossService.parseListString(config.getKeywords()).isEmpty()) {
+                response.put("success", false);
+                response.put("message", "请先填写搜索关键词并保存配置");
+                response.put("status", "missing_keywords");
+                return ResponseEntity.badRequest().body(response);
+            }
+            if (bossService.parseListString(config.getCityCode()).isEmpty()) {
+                response.put("success", false);
+                response.put("message", "请先选择工作城市并保存配置");
+                response.put("status", "missing_city");
                 return ResponseEntity.badRequest().body(response);
             }
             if (bossJobService.isRunning()) {
@@ -105,10 +115,11 @@ public class BossController {
                 response.put("runningSeconds", seconds);
                 return ResponseEntity.badRequest().body(response);
             }
+            lastProgress = JobProgressMessage.info("boss", "任务已提交，正在检查浏览器...");
             CompletableFuture.runAsync(() -> bossJobService.executeDelivery(pm -> {
                 sendBossProgress(pm);
                 log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
-            }));
+            }, background));
             response.put("success", true);
             response.put("message", "Boss任务启动成功");
             response.put("status", "started");
@@ -120,6 +131,18 @@ public class BossController {
             response.put("message", "启动Boss任务失败: " + e.getMessage());
             response.put("error", e.getClass().getSimpleName());
             return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    @PostMapping("/check-search")
+    public ResponseEntity<Map<String, Object>> inspectSearch() {
+        try {
+            return ResponseEntity.ok(Map.of("success", true, "message", bossJobService.inspectSearch()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.warn("BOSS 搜索检查失败", e);
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请检查项目 Chrome 的 BOSS 搜索页面是否正常加载。"));
         }
     }
 
@@ -172,10 +195,14 @@ public class BossController {
     /** GET - 获取Boss任务状态 */
     @GetMapping("/status")
     public ResponseEntity<Map<String, Object>> getBossStatus() {
-        return ResponseEntity.ok(bossJobService.getStatus());
+        Map<String, Object> status = bossJobService.getStatus();
+        JobProgressMessage snapshot = lastProgress;
+        if (snapshot != null) status.put("lastProgress", snapshot);
+        return ResponseEntity.ok(status);
     }
 
     private void sendBossProgress(JobProgressMessage message) {
+        lastProgress = message;
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
         for (SseEmitter emitter : bossProgressEmitters) {
             try {

@@ -48,6 +48,8 @@ public class Boss {
     @Setter
     private Page page;
     @Setter
+    private boolean background;
+    @Setter
     private BossConfig config;
     private final BossService bossService;
     private final AiService aiService;
@@ -108,7 +110,17 @@ public class Boss {
     /**
      * 执行投递
      */
+    private final BossBackgroundBrowser tabs = new BossBackgroundBrowser();
+
     public int execute() {
+        try (tabs) {
+            // 仅在开始时切换到搜索标签。职位详情和沟通继续使用后台页。
+            page.bringToFront();
+            return executeCities();
+        }
+    }
+
+    private int executeCities() {
         for (String cityCode : config.getCityCode()) {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 progressCallback.accept("用户取消投递", 0, 0);
@@ -241,7 +253,9 @@ public class Boss {
             // 单个关键词失败不该让整个投递任务中止，下面整段都包在 try 里
             try {
             // 进列表页 + 等列表渲染，整段带重试
+            progressCallback.accept("正在搜索：" + keyword, null, null);
             openJobListWithRetry(keyword, url, cityCode);
+            progressCallback.accept("已进入搜索结果，正在加载职位列表…", null, null);
 
             // 1. 基于 footer 出现滚动到底，确保加载全部岗位
             int lastCount = -1;
@@ -336,30 +350,19 @@ public class Boss {
                 // 重新获取卡片，避免元素过期
                 cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
                 // 在点击卡片时同步等待岗位详情接口返回，随后解析并入库
-                Response detailResp = null;
+                progressCallback.accept("正在读取第 " + (i + 1) + "/" + count + " 个职位的详情", i, count);
+                Response detailResp;
                 try {
                     if (i == 0 && count > 1) {
-                        // 第一个卡片默认展开不会触发请求：先切到第二个，再切回第一个，并在返回第一个时监听响应
-                        final Locator secondCard = cards.nth(1);
-                        secondCard.click();
-                        PlaywrightUtil.sleep(1);
-                        final Locator firstCard = cards.nth(0);
-                        detailResp = page.waitForResponse(r -> {
-                            try {
-                                return r.url() != null && r.url().contains("/wapi/zpgeek/job/detail.json")
-                                        && "GET".equalsIgnoreCase(r.request().method());
-                            } catch (Throwable ignore) { return false; }
-                        }, firstCard::click);
-                    } else {
-                        final Locator cardToClick = cards.nth(i);
-                        detailResp = page.waitForResponse(r -> {
-                            try {
-                                return r.url() != null && r.url().contains("/wapi/zpgeek/job/detail.json")
-                                        && "GET".equalsIgnoreCase(r.request().method());
-                            } catch (Throwable ignore) { return false; }
-                        }, cardToClick::click);
+                        // 首项默认展开，先切换到第二项并等详情响应，避免误用上一项的结果。
+                        selectJobCard(cards.nth(1), background);
+                        page.waitForTimeout(600);
                     }
-                } catch (Throwable ignore) {
+                    detailResp = selectJobCard(cards.nth(i), background);
+                } catch (com.microsoft.playwright.PlaywrightException failure) {
+                    checkAccess(page);
+                    progressCallback.accept("未确认当前职位详情，已跳过第 " + (i + 1) + " 个职位", i + 1, count);
+                    continue;
                 }
                 PlaywrightUtil.sleep(1);
 
@@ -414,6 +417,11 @@ public class Boss {
                     }
                 }
 
+                if (jobName == null || jobName.isBlank()) {
+                    checkAccess(page);
+                    progressCallback.accept("未获取到职位信息，已跳过第 " + (i + 1) + " 个职位", i + 1, count);
+                    continue;
+                }
                 // 过滤（全部基于 JSON 字段），并输出过滤原因
                 if (jobName != null && blackJobs != null && blackJobs.stream().anyMatch(jobName::contains)) {
                     String term = findMatchedTerm(blackJobs, jobName);
@@ -448,8 +456,15 @@ public class Boss {
 
                 // 输出
                 progressCallback.accept("正在投递：" + jobName, i + 1, count);
-                if (resumeSubmission(keyword, job)) {
-                    postCount++;
+                try {
+                    if (resumeSubmission(keyword, job)) {
+                        postCount++;
+                    }
+                } catch (BossBackgroundBrowser.NeedsUserAction e) {
+                    throw e;
+                } catch (Exception e) {
+                    log.warn("岗位处理失败，跳过当前岗位 | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName(), e);
+                    progressCallback.accept("岗位处理失败，已跳过：" + jobName + "（" + e.getClass().getSimpleName() + "）", i + 1, count);
                 }
 
                 // 为避免点击下面的卡片触发页面刷新：在点击5个卡片之后，每次点击后适度下滑
@@ -474,6 +489,8 @@ public class Boss {
                 }
             }
             log.info("【{}】岗位已投递完毕！已投递岗位数量:{}", keyword, postCount);
+            } catch (BossBackgroundBrowser.NeedsUserAction e) {
+                throw e;
             } catch (Exception e) {
                 log.error("【{}】处理失败，跳过该关键词继续下一个：{}", keyword, e.getMessage(), e);
                 if (progressCallback != null) {
@@ -677,6 +694,79 @@ public class Boss {
             return;
         }
         params.add(param.startsWith("&") ? param.substring(1) : param);
+    }
+
+    private Response selectJobCard(Locator card, boolean reuse) {
+        return page.waitForResponse(response -> response.url().contains("/wapi/zpgeek/job/detail.json")
+                        && "GET".equalsIgnoreCase(response.request().method()),
+                new Page.WaitForResponseOptions().setTimeout(8500), () -> {
+                    // Only select the list item itself, never a link or chat control inside it.
+                    if (reuse) card.evaluate("item => item.click()");
+                    else card.click(new Locator.ClickOptions().setTimeout(5000));
+                });
+    }
+
+    /** Read-only check. Only select a job in the list, never contact a recruiter. */
+    public String inspectSearch() {
+        if (page == null || page.isClosed()) throw new IllegalStateException("请重新打开项目 BOSS 窗口");
+        if (config.getKeywords().isEmpty() || config.getCityCode().isEmpty()) {
+            throw new IllegalStateException("请先保存搜索关键词和城市");
+        }
+        page.bringToFront();
+        String base = getSearchUrl(config.getCityCode().getFirst());
+        String url = base + (base.contains("?") ? "&" : "?") + "query="
+                + URLEncoder.encode(config.getKeywords().getFirst(), StandardCharsets.UTF_8);
+        var options = new Page.NavigateOptions().setWaitUntil(com.microsoft.playwright.options.WaitUntilState.DOMCONTENTLOADED)
+                .setTimeout(25000);
+        Locator more = page.locator("a.more-job-btn[href^='/job_detail/']").first();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            page.navigate(url, options);
+            try {
+                page.waitForCondition(() -> isSecurityVerifyUrl(page.url()) || page.url().contains("/web/user/")
+                                || (more.count() > 0 && countJobCards() > 0),
+                        new Page.WaitForConditionOptions().setTimeout(12000));
+            } catch (com.microsoft.playwright.TimeoutError ignored) {}
+            if (isSecurityVerifyUrl(page.url())) throw new IllegalStateException("请在项目 Chrome 中完成 BOSS 安全验证");
+            if (page.url().contains("/web/user/") || page.url().contains("/web/passport/"))
+                throw new IllegalStateException("请在项目 Chrome 中重新登录 BOSS");
+            if (countJobCards() > 0) break;
+            log.info("BOSS 搜索页未加载职位：{}", page.evaluate("""
+                    () => ({path:location.pathname, state:document.readyState, visible:document.visibilityState,
+                        cards:document.querySelectorAll('li.job-card-wrapper,li.job-card-box').length,
+                        login:!!document.querySelector('a[href*="/web/user/"]'),
+                        empty:/暂无相关|未找到相关|没有找到相关/.test(document.body.innerText)})
+                    """));
+        }
+        int count = countJobCards();
+        if (count == 0 || more.count() == 0) {
+            throw new IllegalStateException("当前找到 " + count + " 个职位，未确认详情入口。请检查搜索条件及登录状态。");
+        }
+        if (count > 1) {
+            String previous = more.getAttribute("href");
+            try {
+                Response selected = selectJobCard(page.locator(JOB_LIST_SELECTOR).nth(1), true);
+                if (!selected.ok() || new org.json.JSONObject(selected.text()).optJSONObject("zpData") == null)
+                    throw new IllegalStateException("职位详情暂不可用，请检查 BOSS 页面提示。");
+                page.waitForCondition(() -> !java.util.Objects.equals(previous, more.getAttribute("href")),
+                        new Page.WaitForConditionOptions().setTimeout(4500));
+            } catch (com.microsoft.playwright.TimeoutError timeout) {
+                throw new IllegalStateException("职位列表已加载，但切换职位后未确认详情更新，请检查 BOSS 页面。");
+            }
+        }
+        String path = more.getAttribute("href");
+        if (path == null || !path.startsWith("/job_detail/")) throw new IllegalStateException("职位详情链接已变更");
+        try (tabs) {
+            Page detail = tabs.detailFor(page);
+            detail.navigate("https://www.zhipin.com" + path, options);
+            Locator contact = detail.locator("a.btn-startchat, a.op-btn-chat").first();
+            try {
+                detail.waitForCondition(() -> isSecurityVerifyUrl(detail.url()) || contact.isVisible(),
+                        new Page.WaitForConditionOptions().setTimeout(10000));
+            } catch (com.microsoft.playwright.TimeoutError ignored) {}
+            if (isSecurityVerifyUrl(detail.url())) throw new IllegalStateException("BOSS 详情页要求验证，请在可见窗口中查看职位。");
+            if (!contact.isVisible()) throw new IllegalStateException("已加载详情，未找到沟通入口。");
+            return "首屏识别到 " + count + " 个职位，后台详情页已加载并找到沟通按钮。本次检查未发起聊天。";
+        }
     }
 
     private String getSearchUrl(String cityCode) {
@@ -886,8 +976,12 @@ public class Boss {
             try {
                 openJobList(keyword, targetUrl, cityCode);
                 waitForJobList();
+                checkAccess(page);
                 return;
+            } catch (BossBackgroundBrowser.NeedsUserAction e) {
+                throw e;
             } catch (RuntimeException e) {
+                checkAccess(page);
                 last = e;
                 log.warn("【{}】进入岗位列表失败（第{}/2次）：{}", keyword, attempt,
                         e.getMessage() == null ? e.toString() : e.getMessage().split("\n")[0]);
@@ -925,20 +1019,11 @@ public class Boss {
      * 页面在这期间可能还在跳转，一次失败不代表真的没有列表。
      */
     private void waitForJobList() {
-        // Boss 改版频繁，推荐页和搜索结果页的容器类名不一样。
-        // 用逗号把候选选择器拼成一个，让 Playwright 一次性等"任意一个先出现"，
-        // 不要逐个 8 秒串行试 —— 那样一轮就要 48 秒，页面正常时也慢得像卡死。
-        String containers = String.join(", ",
-                "ul.rec-job-list",
-                "ul.job-list-box",
-                ".job-list-box",
-                ".search-job-result",
-                "li.job-card-box",
-                "li.job-card-wrapper");
-
+        // 空容器可能先于职位渲染。等待投递循环实际读取的卡片。
         for (int attempt = 1; attempt <= 3; attempt++) {
+            checkAccess(page);
             try {
-                page.waitForSelector(containers,
+                page.waitForSelector(JOB_LIST_SELECTOR,
                         new Page.WaitForSelectorOptions().setTimeout(15_000));
                 log.info("岗位列表容器已出现（第{}次尝试）", attempt);
                 return;
@@ -1026,11 +1111,11 @@ public class Boss {
             return false;
         }
         String detailUrl = "https://www.zhipin.com" + href;
-        // 2. 在新窗口打开详情页
-        Page detailPage = page.context().newPage();
-        try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
+        Page detailPage = background ? tabs.detailFor(page) : page.context().newPage();
+        try (BossChatNavigator navigator = new BossChatNavigator(detailPage, background)) {
             detailPage.navigate(detailUrl);
             PlaywrightUtil.sleep(1);
+            checkAccess(detailPage);
 
             // 3. 根据开关选择是否允许对已沟通过的Boss再次发送消息
             Locator chatBtn = detailPage.locator("a.btn-startchat, a.op-btn-chat");
@@ -1040,7 +1125,6 @@ public class Boss {
             for (int i = 0; i < 5; i++) {
                 if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                     log.info("停止指令已触发，结束查找聊天按钮 | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
-                    try { detailPage.close(); } catch (Exception ignore) {}
                     return false;
                 }
                 if (chatBtn.count() > 0) {
@@ -1048,7 +1132,6 @@ public class Boss {
                     if (buttonText != null && buttonText.contains("继续沟通")
                             && !Boolean.TRUE.equals(config.getAllowRepeatChat())) {
                         log.info("已关闭重复沟通，跳过已沟通Boss | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
-                        try { detailPage.close(); } catch (Exception ignore) {}
                         return false;
                     }
                     if (buttonText != null && (buttonText.contains("立即沟通")
@@ -1062,25 +1145,41 @@ public class Boss {
             }
             if (!foundChatBtn) {
                 log.warn("未找到可用的沟通按钮，跳过岗位: {}", job.getJobName());
-                // 关闭详情页
-                try {
-                    detailPage.close();
-                } catch (Exception ignore) {
-                }
                 return false;
             }
             if (repeatChat) {
                 repeatMessage = config.randomRepeatChatMessage();
                 if (repeatMessage == null) {
                     log.info("重复沟通消息列表为空，跳过岗位：{}", job.getJobName());
-                    try { detailPage.close(); } catch (Exception ignore) {}
                     return false;
+                }
+            }
+            // AI 请求可能耗时较长。先生成话术，再进入聊天页，避免输入框在等待期间失效。
+            String aiMessage = null;
+            if (!repeatChat && Boolean.TRUE.equals(config.getEnableAI())) {
+                String jd = job.getJobInfo();
+                if (jd != null && !jd.isEmpty()) {
+                    AiMessageDecision decision = generateAiMessage(keyword, job.getJobName(), jd);
+                    if (decision.skipCurrentJob()) {
+                        log.info("AI判断不匹配，跳过当前岗位 | 公司：{} | 岗位：{}",
+                                job.getCompanyName(), job.getJobName());
+                        if (progressCallback != null) {
+                            progressCallback.accept("AI判断不匹配，跳过当前岗位：" + job.getJobName(), 0, 0);
+                        }
+                        return false;
+                    }
+                    aiMessage = decision.message();
                 }
             }
             BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat,
                     Boolean.TRUE.equals(config.getAllowRepeatChat()), shouldStopCallback, 20_000);
-            if (chat == null) return false;
+            if (chat == null) {
+                if (!detailPage.isClosed()) checkAccess(detailPage);
+                if (progressCallback != null) progressCallback.accept("未进入聊天页，跳过当前岗位：" + job.getJobName(), 0, 0);
+                return false;
+            }
             detailPage = chat.page();
+            checkAccess(detailPage);
             repeatChat = chat.repeat();
             // 重复沟通状态由岗位按钮决定，通知框本身不代表旧会话。
             if (repeatChat && repeatMessage == null) {
@@ -1090,31 +1189,22 @@ public class Boss {
                     return false;
                 }
             }
-            Locator inputLocator = chat.input();
-
-            // 5. AI智能生成打招呼语
-            String aiMessage = null;
-            if (!repeatChat && Boolean.TRUE.equals(config.getEnableAI())) {
-                String jd = job.getJobInfo();
-                if (jd != null && !jd.isEmpty()) {
-                    AiMessageDecision decision = generateAiMessage(keyword, job.getJobName(), jd);
-                    if (decision.skipCurrentJob()) {
-                        log.info("AI返回false，跳过当前岗位投递 | 公司：{} | 岗位：{}",
-                                job.getCompanyName(), job.getJobName());
-                        if (progressCallback != null) {
-                            progressCallback.accept("AI判断不匹配，跳过当前岗位：" + job.getJobName(), 0, 0);
-                        }
-                        try { detailPage.close(); } catch (Exception ignore) {}
-                        return false;
-                    }
-                    aiMessage = decision.message();
-                }
-            }
             String message = repeatChat ? repeatMessage : (isValidString(aiMessage) ? aiMessage : config.getSayHi());
 
             // 6. 输入打招呼语
-            Locator input = inputLocator.first();
-            input.click();
+            Locator input = detailPage.locator(BossChatNavigator.INPUT).first();
+            try {
+                if (detailPage.isClosed() || input.count() == 0 || !input.isVisible()) {
+                    log.warn("聊天输入框已消失，跳过岗位：{}", job.getJobName());
+                    if (progressCallback != null) progressCallback.accept("聊天输入框未就绪，跳过当前岗位：" + job.getJobName(), 0, 0);
+                    return false;
+                }
+                input.click(new Locator.ClickOptions().setTimeout(3_000));
+            } catch (com.microsoft.playwright.PlaywrightException e) {
+                log.warn("聊天输入框无法操作，跳过岗位：{}，原因：{}", job.getJobName(), e.getMessage());
+                if (progressCallback != null) progressCallback.accept("聊天输入框无法操作，跳过当前岗位：" + job.getJobName(), 0, 0);
+                return false;
+            }
             Object tagObj = input.evaluate("el => el.tagName.toLowerCase()");
             if (tagObj instanceof String && ((String) tagObj).equals("textarea")) {
                 input.fill(message);
@@ -1127,6 +1217,7 @@ public class Boss {
             Locator sendText = detailPage.locator("div.send-message, button[type='send'].btn-send, button.btn-send");
             boolean sendSuccess = false;
             if (sendText.count() > 0) {
+                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) return false;
                 sendText.first().click();
                 PlaywrightUtil.sleep(1);
                 sendSuccess = true;
@@ -1142,11 +1233,6 @@ public class Boss {
 
             log.info("投递完成 | 公司：{} | 岗位：{} | 薪资：{} | 招呼语：{} | 图片简历：{}", job.getCompanyName(), job.getJobName(), job.getSalary(), message, imgResume ? "已发送" : "未发送");
 
-            // 9. 关闭新打开的详情页
-            try {
-                detailPage.close();
-            } catch (Exception ignore) {
-            }
             PlaywrightUtil.sleep(1);
 
             // 10. 更新数据库投递状态 & 成功投递加入结果
@@ -1797,7 +1883,7 @@ public class Boss {
      * div.geetest_success_correct 那一套），而原来的判断只认 verify-slider，
      * 导致真正遇到验证时程序把关键词当失败跳过，人也不知道要去过验证。
      */
-    private static boolean isSecurityVerifyUrl(String url) {
+    static boolean isSecurityVerifyUrl(String url) {
         if (url == null) {
             return false;
         }
@@ -1807,30 +1893,27 @@ public class Boss {
                 || url.contains("security-check");
     }
 
-    private void waitForSliderVerify(Page page) {
-        // 最多等待5分钟（防呆，防止死循环）
-        long start = System.currentTimeMillis();
-        while (true) {
-            String url = page.url();
-            if (isSecurityVerifyUrl(url)) {
-                progressCallback.accept("请手动完成Boss直聘滑块验证，通过后在控制台回车继续...", 0, 0);
-                System.out.println("\n【滑块验证】请手动完成Boss直聘滑块验证，通过后在控制台回车继续…");
-                try {
-                    System.in.read();
-                } catch (Exception e) {
-                    log.error("等待滑块验证输入异常: {}", e.getMessage());
-                }
-                PlaywrightUtil.sleep(1);
-                // 验证通过后页面url会变，循环再检测一次
-                continue;
-            }
-            if ((System.currentTimeMillis() - start) > 5 * 60 * 1000) {
-                throw new RuntimeException("滑块验证超时！");
-            }
-            break;
+    private void checkAccess(Page tab) {
+        if (isSecurityVerifyUrl(tab.url())) waitForSliderVerify(tab);
+        if (tab.url().contains("/web/user/") || tab.url().contains("/web/passport/")) {
+            throw new BossBackgroundBrowser.NeedsUserAction("BOSS 已跳转到登录页面，请在项目 Chrome 中重新登录。");
         }
     }
 
+    void waitForSliderVerify(Page tab) {
+        progressCallback.accept("请在项目 Chrome 中完成 BOSS 安全验证。验证通过后会自动继续，最长等待 5 分钟。", null, null);
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(5);
+        while (isSecurityVerifyUrl(tab.url())) {
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                throw new BossBackgroundBrowser.NeedsUserAction("已取消等待验证，任务已停止。");
+            }
+            if (tab.isClosed() || System.nanoTime() >= deadline) {
+                throw new BossBackgroundBrowser.NeedsUserAction("未完成 BOSS 安全验证，任务已停止。");
+            }
+            tab.waitForTimeout(500);
+        }
+        progressCallback.accept("验证页面已退出，正在检查职位列表…", null, null);
+    }
 
     private boolean isLoginRequired() {
         try {

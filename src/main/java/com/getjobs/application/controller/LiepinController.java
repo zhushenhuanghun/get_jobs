@@ -111,10 +111,19 @@ public class LiepinController {
         }
     }
 
-    /**
-     * 停止猎聘任务
-     * @return 响应结果
-     */
+    /** 检查岗位列表与沟通按钮，不发起聊天。 */
+    @PostMapping("/check-search")
+    public ResponseEntity<Map<String, Object>> inspectSearch() {
+        try {
+            return ResponseEntity.ok(Map.of("success", true, "message", liepinJobService.inspectSearch()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (Exception e) {
+            log.warn("猎聘搜索检查失败", e);
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请检查猎聘页面是否正常加载。"));
+        }
+    }
+
     @PostMapping("/stop")
     public ResponseEntity<Map<String, Object>> stopLiepinJob() {
         Map<String, Object> response = new HashMap<>();

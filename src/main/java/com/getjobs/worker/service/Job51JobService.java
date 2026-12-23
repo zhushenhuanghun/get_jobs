@@ -98,7 +98,7 @@ public class Job51JobService implements JobPlatformService {
             job51.prepare();
 
             // 必须跑在 Playwright 专用线程上，否则会和后台登录监控并发操作同一条连接
-            int deliveredCount = playwrightManager.callOnPlaywright(job51::execute);
+            int deliveredCount = playwrightManager.runDelivery("51job", job51::execute);
 
             if (shouldStop) {
                 progressCallback.accept(JobProgressMessage.info(PLATFORM, "任务已停止，已确认 " + deliveredCount + " 个"));

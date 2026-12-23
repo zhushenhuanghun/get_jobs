@@ -93,6 +93,40 @@ class PlatformDeliveryDomTest {
         verify(service, never()).markDelivered(anyLong());
     }
 
+    @Test void liepinSwitchesSharedDetailBeforeReadingChatButton() {
+        serve("""
+            <div class="job-list-item">
+              <div class="job-card-pc-container search-job-card" data-tlg-scm="cid=1_111&ctype=1">A</div>
+              <div class="job-card-pc-container search-job-card" data-tlg-scm="cid=1_222&ctype=1"
+                   onclick="document.querySelector('aside').dataset.jobId='222';document.querySelector('button').innerText='继续沟通'">B</div>
+            </div>
+            <aside data-job-id="111"><button onclick="document.title='sent'">聊一聊</button></aside>
+            """);
+        Liepin worker = new Liepin();
+        LiepinConfig config = new LiepinConfig();
+        config.setKeywords(List.of("产品经理"));
+        worker.setPage(page);
+        worker.setConfig(config);
+        assertTrue(worker.inspectSearch().contains("[聊一聊, 继续沟通]"));
+        assertNotEquals("sent", page.title());
+    }
+
+    @Test void liepinPreviewFindsHoverButtonWithoutSending() {
+        serve("""
+            <div class="job-card-pc-container" onmouseover="this.querySelector('button').hidden=false">
+              <div class="recruiter-info-box">招聘</div>
+              <button hidden onclick="document.title='sent'">聊一聊</button>
+            </div>
+            """);
+        Liepin worker = new Liepin();
+        LiepinConfig config = new LiepinConfig();
+        config.setKeywords(List.of("产品经理"));
+        worker.setPage(page);
+        worker.setConfig(config);
+        assertTrue(worker.inspectSearch().contains("聊一聊"));
+        assertNotEquals("sent", page.title());
+    }
+
     @Test void liepinSinglePageNeedsNoPagination() {
         serve("""
             <div class="jobCardPcContainer" data-tlg-ext='{"jobId":"26"}'>

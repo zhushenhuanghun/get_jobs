@@ -75,6 +75,14 @@ interface ResumeImageInfo {
   previewUrl?: string
 }
 
+interface BossProgress {
+  type: string
+  message: string
+  current?: number
+  total?: number
+  timestamp?: number
+}
+
 export default function BossPage() {
   const [config, setConfig] = useState<BossConfig>({
     keywords: '',
@@ -113,8 +121,16 @@ export default function BossPage() {
   const [newBlacklistKeyword, setNewBlacklistKeyword] = useState('')
   const [blacklistType, setBlacklistType] = useState('company') // 默认为公司
   const [loading, setLoading] = useState(true)
+  const [configLoadError, setConfigLoadError] = useState('')
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
+  const [backgroundDelivery, setBackgroundDelivery] = useState(true)
+  const [runningInBackground, setRunningInBackground] = useState<boolean | null>(null)
+  const [checkingSearch, setCheckingSearch] = useState(false)
+  const [searchCheck, setSearchCheck] = useState('')
+  const [lastProgress, setLastProgress] = useState<BossProgress | null>(null)
+  const [progressHistory, setProgressHistory] = useState<BossProgress[]>([])
+  const pendingStartAt = useRef(0)
   const [checkingLogin, setCheckingLogin] = useState(true)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
@@ -128,6 +144,14 @@ export default function BossPage() {
   const [localResumePreviewUrl, setLocalResumePreviewUrl] = useState<string | null>(null)
   const [showResumePreview, setShowResumePreview] = useState(false)
   const resumeImageInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    try {
+      setBackgroundDelivery(localStorage.getItem('boss.reuseDetailTab') !== 'false')
+    } catch {
+      // 浏览器禁用本地存储时，仍可为本次投递切换模式。
+    }
+  }, [])
 
   useEffect(() => {
     return () => {
@@ -204,10 +228,58 @@ export default function BossPage() {
     }
   }, [])
 
-  const fetchAllData = async () => {
+  useEffect(() => {
+    const refreshStatus = async () => {
+      try {
+        const response = await fetch(`${API_BASE}/api/boss/status`, { cache: 'no-store' })
+        if (!response.ok) return
+        const status = await response.json()
+        setIsLoggedIn(Boolean(status.isLoggedIn))
+        setCheckingLogin(false)
+        if (status.isRunning || Date.now() - pendingStartAt.current > 5000) {
+          setIsDelivering(Boolean(status.isRunning))
+          setRunningInBackground(status.isRunning ? Boolean(status.background) : null)
+        }
+        if (status.lastProgress) setLastProgress(status.lastProgress)
+      } catch (_) {
+        // SSE and the configuration request show connection failures separately.
+      }
+    }
+    refreshStatus()
+    const timer = window.setInterval(refreshStatus, 3000)
+    const progressClient = createSSEWithBackoff(`${API_BASE}/api/boss/stream`, {
+      listeners: [{
+        name: 'progress',
+        handler: event => {
+          try {
+            const progress = JSON.parse(event.data) as BossProgress
+            setLastProgress(progress)
+            setProgressHistory(previous => {
+              if (previous.some(item => item.timestamp === progress.timestamp && item.message === progress.message)) return previous
+              return [...previous, progress].slice(-20)
+            })
+            if (progress.type === 'success' || progress.type === 'error' || progress.message.startsWith('任务已结束')) {
+              pendingStartAt.current = 0
+              setIsDelivering(false)
+            }
+          } catch (error) {
+            console.error('解析Boss投递进度失败:', error)
+          }
+        },
+      }],
+    })
+    return () => {
+      window.clearInterval(timer)
+      progressClient.close()
+    }
+  }, [])
+
+  const fetchAllData = async (): Promise<boolean> => {
     try {
-      const response = await fetch(`${API_BASE}/api/boss/config`)
+      const response = await fetch(`${API_BASE}/api/boss/config`, { cache: 'no-store' })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json()
+      setConfigLoadError('')
 
       console.log('Fetched data:', data)
       console.log('Blacklist:', data.blacklist)
@@ -393,8 +465,11 @@ export default function BossPage() {
         console.log('Normalized blacklist:', normalizedBlacklist)
         setBlacklist(normalizedBlacklist)
       }
+      return true
     } catch (error) {
       console.error('Failed to fetch data:', error)
+      setConfigLoadError('无法读取已保存的Boss配置，请确认后端服务运行后重试。当前页面中的输入不会自动保存。')
+      return false
     } finally {
       setLoading(false)
     }
@@ -420,7 +495,7 @@ export default function BossPage() {
     return `[${list.join(',')}]`
   }
 
-  const handleSave = async (silent: boolean = false, overrides?: Partial<BossConfig>) => {
+  const handleSave = async (silent: boolean = false, overrides?: Partial<BossConfig>): Promise<boolean> => {
     try {
       // 组装要保存的负载：多选使用括号列表
       const payload: BossConfig = {
@@ -445,33 +520,37 @@ export default function BossPage() {
       })
 
       if (response.ok) {
-        // 统一保存 Cookie（Boss）
-        try {
-          await fetch(`${API_BASE}/api/cookie/save?platform=boss`, { method: 'POST' })
-        } catch (e) {
-          console.warn('保存 Cookie 失败（Boss）:', e)
+        const reloaded = await fetchAllData()
+        if (!reloaded) throw new Error('配置已提交，但重新读取失败，请检查服务状态')
+        // 登录态由浏览器监控自动保存；这里同步保存当前已登录的 Cookie。
+        if (isLoggedIn && !silent) {
+          try {
+            await fetch(`${API_BASE}/api/cookie/save?platform=boss`, { method: 'POST' })
+          } catch (e) {
+            console.warn('保存 Cookie 失败（Boss）:', e)
+          }
         }
-
-        fetchAllData()
         if (!silent) {
-          setSaveResult({ success: true, message: '保存成功，配置与Cookie已更新。' })
+          setSaveResult({ success: true, message: '配置已保存到数据库，重新读取成功。' })
           setShowSaveDialog(true)
         }
+        return true
       } else {
-        // 保存失败：不弹框，记录日志
-        console.warn('保存失败：后端返回非 2xx 状态')
+        const detail = await response.text().catch(() => '')
+        console.warn('保存失败：', response.status, detail)
         if (!silent) {
-          setSaveResult({ success: false, message: '保存失败：后端返回异常状态。' })
+          setSaveResult({ success: false, message: `保存失败（HTTP ${response.status}），请检查后端日志。` })
           setShowSaveDialog(true)
         }
+        return false
       }
     } catch (error) {
       console.error('Failed to save config:', error)
-      // 保存失败：不弹框
       if (!silent) {
-        setSaveResult({ success: false, message: '保存失败：网络或服务异常。' })
+        setSaveResult({ success: false, message: error instanceof Error ? error.message : '保存失败：网络或服务异常。' })
         setShowSaveDialog(true)
       }
+      return false
     }
   }
 
@@ -582,16 +661,54 @@ export default function BossPage() {
     }
   }
 
-  const handleStartDelivery = async () => {
+  const checkSearch = async () => {
+    setCheckingSearch(true)
+    setSearchCheck('正在用已保存的第一个关键词和城市检查职位及详情页…')
     try {
+      const response = await fetch(`${API_BASE}/api/boss/check-search`, { method: 'POST' })
+      const data = await response.json()
+      setSearchCheck(data.message || '检查失败，请查看项目 Chrome')
+    } catch {
+      setSearchCheck('无法连接检查服务，请检查后端连接')
+    } finally {
+      setCheckingSearch(false)
+    }
+  }
+
+  const handleStartDelivery = async () => {
+    if (checkingSearch) return
+    setSearchCheck('')
+    try {
+      if (!keywordsDisplay.trim()) {
+        setSaveResult({ success: false, title: '无法开始投递', message: '请先填写搜索关键词。' })
+        setShowSaveDialog(true)
+        return
+      }
+      if (!config.cityCode) {
+        setSaveResult({ success: false, title: '无法开始投递', message: '请先选择工作城市。' })
+        setShowSaveDialog(true)
+        return
+      }
+      pendingStartAt.current = Date.now()
+      setProgressHistory([])
+      setLastProgress({ type: 'info', message: '正在保存本次搜索条件…' })
       setIsDelivering(true)
-      const response = await fetch(`${API_BASE}/api/boss/start`, {
+      if (!await handleSave(true)) {
+        pendingStartAt.current = 0
+        setSaveResult({ success: false, title: '无法开始投递', message: '配置保存失败，任务未启动。请检查后端服务。' })
+        setShowSaveDialog(true)
+        setIsDelivering(false)
+        return
+      }
+      pendingStartAt.current = Date.now()
+      setLastProgress({ type: 'info', message: '配置已保存，正在启动投递任务...' })
+      const response = await fetch(`${API_BASE}/api/boss/start?background=${backgroundDelivery}`, {
         method: 'POST',
       })
       const data = await response.json()
 
       if (data.success) {
-        // 启动成功：不弹框，进度通过 SSE 推送
+        setLastProgress({ type: 'info', message: '任务已提交，正在检查浏览器和搜索结果...' })
       } else {
         // 启动失败必须让用户看见。
         // 之前这里只写 console.warn，后端返回"请先登录"或"任务已在运行中"时，
@@ -599,6 +716,7 @@ export default function BossPage() {
         console.warn('启动失败：', data.message)
         setSaveResult({ success: false, title: '启动失败', message: data.message || '启动投递失败，请查看后端日志' })
         setShowSaveDialog(true)
+        pendingStartAt.current = 0
         setIsDelivering(false)
       }
     } catch (error) {
@@ -609,6 +727,7 @@ export default function BossPage() {
         message: `无法连接后端服务（${API_BASE}），请确认服务已启动`,
       })
       setShowSaveDialog(true)
+      pendingStartAt.current = 0
       setIsDelivering(false)
     }
   }
@@ -621,8 +740,9 @@ export default function BossPage() {
       const data = await response.json()
 
       if (data.success) {
-        // 停止成功：不弹框
-        setIsDelivering(false)
+        // 仅收到停止请求，等任务释放浏览器后再允许启动下一次。
+        pendingStartAt.current = 0
+        setLastProgress({ type: 'info', message: '正在停止投递，请等待当前操作结束…' })
       } else {
         // 停止失败：也要将状态设置为未投递（因为可能任务已经结束）
         console.warn('停止失败：', data.message)
@@ -684,7 +804,7 @@ export default function BossPage() {
                 <BiStop className="mr-1" /> 停止投递
               </Button>
             ) : (
-              <Button onClick={handleStartDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
+              <Button disabled={checkingSearch} onClick={handleStartDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
                 <BiPlay className="mr-1" /> 开始投递
               </Button>
             )}
@@ -697,6 +817,64 @@ export default function BossPage() {
           </div>
         }
       />
+
+      {configLoadError && (
+        <div role="alert" className="rounded-lg border border-red-300 bg-red-50 p-4 text-sm text-red-800">
+          {configLoadError}
+          <Button type="button" variant="outline" size="sm" className="ml-3" onClick={() => { void fetchAllData() }}>
+            重新读取
+          </Button>
+        </div>
+      )}
+
+      <div role="status" className="rounded-lg border bg-card p-4 text-sm" aria-live="polite">
+        <div className="flex flex-wrap gap-x-6 gap-y-2">
+          <span>Boss登录（可见窗口）：<strong>{checkingLogin ? '检测中' : isLoggedIn ? '已登录' : '未登录'}</strong></span>
+          <span>投递任务：<strong>{isDelivering ? '运行中' : '未运行'}</strong></span>
+          <label className="inline-flex items-center gap-2 font-medium">
+            <input
+              type="checkbox"
+              className="h-4 w-4 accent-emerald-600"
+              checked={isDelivering ? runningInBackground ?? backgroundDelivery : backgroundDelivery}
+              disabled={isDelivering}
+              onChange={event => {
+                const enabled = event.currentTarget.checked
+                setBackgroundDelivery(enabled)
+                try {
+                  localStorage.setItem('boss.reuseDetailTab', String(enabled))
+                } catch {
+                  // 仅在当前页面保留选择。
+                }
+              }}
+            />
+            复用后台标签页
+          </label>
+          <Button type="button" variant="outline" size="sm" disabled={checkingSearch || isDelivering || !isLoggedIn} onClick={checkSearch}>
+            {checkingSearch ? '检查中…' : '检查已保存的搜索条件（不投递）'}
+          </Button>
+        </div>
+        {searchCheck && <p className="mt-2 font-medium">{searchCheck}</p>}
+        <p className="mt-2 text-muted-foreground">
+          使用项目 Chrome 的 BOSS 登录状态。勾选后，职位详情共用一个后台标签页，可最小化窗口。取消勾选可恢复逐个打开详情页。遇到验证时，请在项目 Chrome 中手动完成。
+        </p>
+        {lastProgress && (
+          <p className={`mt-2 ${lastProgress.type === 'error' ? 'text-red-600' : lastProgress.type === 'warning' ? 'text-amber-700' : 'text-muted-foreground'}`}>
+            最近进度：{lastProgress.message}
+            {lastProgress.current != null && lastProgress.total != null && lastProgress.total > 0
+              ? `（${lastProgress.current}/${lastProgress.total}）` : ''}
+          </p>
+        )}
+        {progressHistory.length > 1 && (
+          <details className="mt-2 text-muted-foreground">
+            <summary className="cursor-pointer">查看本次进度记录</summary>
+            <ul className="mt-2 max-h-40 space-y-1 overflow-auto">
+              {progressHistory.map((entry, index) => (
+                <li key={`${entry.timestamp ?? 0}-${index}`}>{entry.message}</li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </div>
 
       <Tabs defaultValue="config" className="w-full">
         <TabsList className="grid w-full grid-cols-2">
@@ -716,9 +894,9 @@ export default function BossPage() {
             </CardHeader>
             <CardContent>
               <div className="space-y-4">
-                <p className="text-sm text-muted-foreground">请在浏览器标签页中登录 Boss 直聘平台，登录成功后系统会自动检测登录状态。</p>
-                <p className="text-sm text-muted-foreground">登录成功后，点击“开始投递”按钮启动自动投递任务。</p>
-                <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
+                <p className="text-sm text-muted-foreground">请在程序启动的 Chrome 窗口中登录 Boss 直聘。此处的“Boss登录”状态会自动更新；普通浏览器中的登录态不会自动同步到程序浏览器。</p>
+                <p className="text-sm text-muted-foreground">填好关键词和城市后，点击“保存配置”；点击“开始投递”时也会先保存，再启动任务。</p>
+                <p className="text-sm text-muted-foreground">任务进度显示在页面顶部。投递分析只统计已抓取的岗位和投递结果，不代表任务是否仍在运行。</p>
               </div>
             </CardContent>
           </Card>

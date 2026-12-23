@@ -1,12 +1,15 @@
 package com.getjobs.worker.boss;
 
 import com.microsoft.playwright.*;
+
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Path;
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 /** 仅使用路由拦截的模拟网页，不连接招聘网站，也不发送任何消息。 */
@@ -32,6 +35,73 @@ class BossChatNavigatorDomTest {
     }
     @BeforeEach void setup() { context = browser.newContext(); page = context.newPage(); }
     @AfterEach void cleanup() { context.close(); }
+
+    @Test void preflightSwitchesCardsWithoutClickingAnyContactButton() {
+        List<String> paths = new java.util.ArrayList<>();
+        context.route("**/*", route -> {
+            String path = java.net.URI.create(route.request().url()).getPath();
+            paths.add(path);
+            String html = switch (path) {
+                case "/web/geek/jobs" -> """
+                        <ul class="rec-job-list"><li class="job-card-box">first</li>
+                        <li class="job-card-box" onclick="fetch('/wapi/zpgeek/job/detail.json').then(() => document.querySelector('a').href='/job_detail/two')">second</li></ul>
+                        <a class="more-job-btn" href="/job_detail/one">详情</a>""";
+                case "/wapi/zpgeek/job/detail.json" -> "{\"zpData\":{\"jobInfo\":{\"jobName\":\"AI\"}}}";
+                case "/job_detail/two" -> "<a class='btn-startchat' href='/contact'>立即沟通</a>";
+                default -> "";
+            };
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody(html));
+        });
+        Boss boss = new Boss(null, null, null);
+        BossConfig config = new BossConfig();
+        config.setCityCode(List.of("101210100"));
+        config.setKeywords(List.of("AI"));
+        boss.setConfig(config);
+        boss.setPage(page);
+        assertTrue(boss.inspectSearch().contains("2 个职位"));
+        assertTrue(paths.contains("/job_detail/two"));
+        assertFalse(paths.contains("/contact"));
+        assertEquals(1, context.pages().size());
+    }
+
+    @Test void sameSessionReusesOneTabAndLeavesOtherPlatformsAlone() {
+        context.route("**/*", route -> route.fulfill(new Route.FulfillOptions()
+                .setContentType("text/html; charset=utf-8")
+                .setBody(route.request().url().contains("/web/geek/chat")
+                        ? "<textarea class='input-area'></textarea>"
+                        : "<button onclick=\"window.open('/web/geek/chat?id=1','_blank')\">立即沟通</button>")));
+        page.navigate("http://getjobs.test/list");
+        page.evaluate("localStorage.setItem('fixture','listing')");
+        Page other = context.newPage();
+        other.navigate("http://other.test/web/user/login");
+        try (var tabs = new BossBackgroundBrowser()) {
+            Page detail = tabs.detailFor(page);
+            for (int i = 0; i < 2; i++) {
+                assertSame(detail, tabs.detailFor(page));
+                detail.navigate("http://getjobs.test/job/" + i);
+                assertEquals("listing", detail.evaluate("localStorage.getItem('fixture')"));
+                try (var navigator = new BossChatNavigator(detail, true)) {
+                    var chat = navigator.open(detail.locator("button"), false, false, null, 5000);
+                    assertNotNull(chat);
+                    assertSame(detail, chat.page());
+                    assertEquals(3, context.pages().size());
+                }
+            }
+        }
+        assertEquals(List.of(page, other), context.pages());
+        assertEquals("http://getjobs.test/list", page.url());
+    }
+
+    @Test void manualVerificationCanFinishWithoutConsoleInput() {
+        context.route("**/*", route -> route.fulfill(new Route.FulfillOptions().setBody("test")));
+        page.navigate("http://getjobs.test/web/passport/zp/verify.html");
+        var boss = new Boss(null, null, null);
+        boss.setProgressCallback((msg, current, total) -> {});
+        boss.setShouldStopCallback(() -> false);
+        page.evaluate("setTimeout(() => history.replaceState(null,'','/web/geek/jobs'), 120)");
+        boss.waitForSliderVerify(page);
+        assertTrue(page.url().endsWith("/web/geek/jobs"));
+    }
 
     void fixture(boolean popup, boolean showModal, boolean navigate, boolean showInput) {
         String target = popup ? "window.open('/chat', '_blank')" : "location.href='/chat'";
