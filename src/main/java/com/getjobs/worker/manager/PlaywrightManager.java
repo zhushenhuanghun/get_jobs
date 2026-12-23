@@ -157,6 +157,21 @@ public class PlaywrightManager {
 
     // 排队中 + 执行中的任务数，给定时监控做"忙就跳过"判断，避免任务堆积
     private final AtomicInteger playwrightQueueDepth = new AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicReference<String> currentDelivery =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    /** A second platform must not start sending later from an invisible queue. */
+    public <T> T runDelivery(String platform, Callable<T> task) {
+        String active = currentDelivery.compareAndExchange(null, platform);
+        if (active != null) {
+            throw new IllegalStateException(active + "正在使用项目浏览器，本次任务未启动。请等它结束或先停止该任务。");
+        }
+        try {
+            return callOnPlaywright(task);
+        } finally {
+            currentDelivery.set(null);
+        }
+    }
 
     /** 当前是否已经在 Playwright 线程上（嵌套调用要就地执行，否则自己等自己会死锁） */
     private boolean onPlaywrightThread() {
@@ -573,9 +588,19 @@ public class PlaywrightManager {
      * 检查Boss是否已登录
      */
     private boolean checkIfLoggedIn() {
-        // 最可靠的信号是登录态 Cookie：不受页面渲染、跳转、加载速度影响。
-        // DOM 探测（头像、登录入口）只作兜底 —— 页面一慢就会误判成未登录，
-        // 而 /api/boss/start 是拿这个结果做准入的，误判会直接导致"请先登录"。
+        // 登录页的明确提示优先于本地 Cookie；Cookie 可能已被服务端判为失效。
+        try {
+            Locator loginAnchor = bossPage.locator("li.nav-sign a, .btns").first();
+            if (isVisibleQuick(loginAnchor)) {
+                String text = loginAnchor.textContent(new Locator.TextContentOptions().setTimeout(LOCATOR_PROBE_TIMEOUT));
+                if (text != null && text.contains("登录")) {
+                    return false;
+                }
+            }
+        } catch (Exception ignored) {}
+
+        // 未看到明确的登录入口时，用浏览器上下文中的登录 Cookie 判断，
+        // 避免页面渲染较慢时误判为未登录。
         try {
             for (Cookie cookie : context.cookies(BOSS_URL)) {
                 if (BOSS_LOGIN_COOKIES.contains(cookie.name)
@@ -585,7 +610,7 @@ public class PlaywrightManager {
             }
         } catch (Exception ignored) {}
 
-        // 更稳健的登录判断：优先检测用户头像/昵称是否可见；备用检测登录入口是否可见且包含“登录”文本
+        // Cookie 不可用时，再检测用户头像或昵称。
         try {
             Locator userLabel = bossPage.locator("li.nav-figure span.label-text").first();
             if (isVisibleQuick(userLabel)) {
@@ -598,17 +623,6 @@ public class PlaywrightManager {
             Locator navFigure = bossPage.locator("li.nav-figure").first();
             if (isVisibleQuick(navFigure)) {
                 return true;
-            }
-        } catch (Exception ignored) {}
-
-        try {
-            // 未登录时通常有“登录/注册”入口或按钮容器
-            Locator loginAnchor = bossPage.locator("li.nav-sign a, .btns").first();
-            if (isVisibleQuick(loginAnchor)) {
-                String text = loginAnchor.textContent(new Locator.TextContentOptions().setTimeout(LOCATOR_PROBE_TIMEOUT));
-                if (text != null && text.contains("登录")) {
-                    return false;
-                }
             }
         } catch (Exception ignored) {}
 
@@ -1683,6 +1697,8 @@ public class PlaywrightManager {
             Boolean previousStatus = loginStatus.get(platform);
             if (isLoggedIn && (previousStatus == null || !previousStatus)) {
                 onLoginSuccess(platform);
+            } else if (!isLoggedIn && Boolean.TRUE.equals(previousStatus)) {
+                setLoginStatus(platform, false);
             }
         } catch (Exception e) {
             // 忽略检查过程中的异常，避免影响正常流程

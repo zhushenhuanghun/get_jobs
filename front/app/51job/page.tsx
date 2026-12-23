@@ -12,6 +12,7 @@ import PageHeader from '@/app/components/PageHeader'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/51job/analysis/AnalysisContent'
 import { API_BASE } from '@/lib/api'
+import { usePlatformDelivery } from '@/lib/use-platform-delivery'
 
 interface Job51Config {
   id?: number
@@ -29,8 +30,10 @@ const MAX_SALARY_SELECTIONS = 5
 export default function Job51Page() {
   const API = process.env.API_BASE_URL || `${API_BASE}`
   const [isLoggedIn, setIsLoggedIn] = useState(false)
-  const [isDelivering, setIsDelivering] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
+  const { isDelivering, deliveryMessage, start, handleStopDelivery } = usePlatformDelivery(
+    '51job', setIsLoggedIn, setCheckingLogin
+  )
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   const [saveResult, setSaveResult] = useState<{ success: boolean; message: string } | null>(null)
@@ -272,49 +275,38 @@ export default function Job51Page() {
     })()
   }, [])
 
-  const handleStartDelivery = async () => {
-    try {
-      setIsDelivering(true)
-      const response = await fetch(`${API}/api/51job/start`, { method: 'POST' })
-      const data = await response.json()
-      if (!data.success) {
-        console.warn('[51job] 启动失败：', data.message)
-        setIsDelivering(false)
+  const deliveryConfig = () => {
+    // 将 jobArea / salary 统一为“中文名”的括号列表字符串，满足后端保存中文的要求
+    const toBracketListString = (v?: string, type?: 'jobArea' | 'salary') => {
+      const t = (v || '').trim()
+      if (!t) return '[]'
+      if (type === 'jobArea') {
+        // 城市允许手动输入，若下拉匹配不到则直接保存输入值
+        const match = (options.jobArea || []).find((o) => o.code === t || o.name === t)
+        const name = match?.name || t
+        return `["${name.replace(/"/g, '\\"')}"]`
       }
-    } catch (error) {
-      console.error('[51job] 启动投递失败：', error)
-      setIsDelivering(false)
+      if (type === 'salary') {
+        // 薪资多选：将selectedSalaries数组映射为中文名数组
+        const names = selectedSalaries
+          .map(code => {
+            const match = (options.salary || []).find(o => o.code === code)
+            return match?.name || ''
+          })
+          .filter(Boolean)
+        return names.length > 0 ? JSON.stringify(names) : '[]'
+      }
+      return `["${t.replace(/"/g, '\\"')}"]"`
+    }
+    return {
+      ...config,
+      keywords: serializeKeywordsForDb(config.keywords),
+      jobArea: toBracketListString(config.jobArea, 'jobArea'),
+      salary: toBracketListString(config.salary, 'salary'),
     }
   }
 
-  const handleStopDelivery = async () => {
-    try {
-      const response = await fetch(`${API}/api/51job/stop`, { method: 'POST' })
-      if (!response.ok) {
-        // 后端返回错误状态码，恢复按钮
-        console.warn('[51job] 停止投递请求失败，状态码:', response.status)
-        setIsDelivering(false)
-        return
-      }
-      
-      const data = await response.json()
-      console.log('[51job] 停止投递响应:', data)
-      
-      // 根据后端返回结果切换按钮状态
-      if (data.success) {
-        // 停止成功，恢复按钮
-        setIsDelivering(false)
-      } else {
-        // 停止失败（可能任务未运行），也恢复按钮
-        console.warn('[51job] 停止投递失败:', data.message)
-        setIsDelivering(false)
-      }
-    } catch (error) {
-      // 网络异常或后端未启动，恢复按钮状态
-      console.error('[51job] 停止投递请求异常:', error)
-      setIsDelivering(false)
-    }
-  }
+  const handleStartDelivery = () => start(deliveryConfig())
 
   const triggerLogout = async () => {
     try {
@@ -343,34 +335,7 @@ export default function Job51Page() {
 
   const handleSaveConfig = async () => {
     try {
-      // 将 jobArea / salary 统一为“中文名”的括号列表字符串，满足后端保存中文的要求
-      const toBracketListString = (v?: string, type?: 'jobArea' | 'salary') => {
-        const t = (v || '').trim()
-        if (!t) return '[]'
-        if (type === 'jobArea') {
-          // 城市允许手动输入，若下拉匹配不到则直接保存输入值
-          const match = (options.jobArea || []).find((o) => o.code === t || o.name === t)
-          const name = match?.name || t
-          return `["${name.replace(/"/g, '\\"')}"]`
-        }
-        if (type === 'salary') {
-          // 薪资多选：将selectedSalaries数组映射为中文名数组
-          const names = selectedSalaries
-            .map(code => {
-              const match = (options.salary || []).find(o => o.code === code)
-              return match?.name || ''
-            })
-            .filter(Boolean)
-          return names.length > 0 ? JSON.stringify(names) : '[]'
-        }
-        return `["${t.replace(/"/g, '\\"')}"]"`
-      }
-      const payload = {
-        ...config,
-        keywords: serializeKeywordsForDb(config.keywords),
-        jobArea: toBracketListString(config.jobArea, 'jobArea'),
-        salary: toBracketListString(config.salary, 'salary'),
-      }
+      const payload = deliveryConfig()
       const response = await fetch(`${API}/api/51job/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -432,6 +397,10 @@ export default function Job51Page() {
           </div>
         }
       />
+
+      <div role="status" className="rounded-lg border bg-card p-4 text-sm">
+        <strong>{isDelivering ? '投递中' : '未运行'}</strong> · {deliveryMessage || '正在检查任务状态…'}
+      </div>
 
       <Tabs defaultValue="config" className="w-full">
         <TabsList className="grid w-full grid-cols-2">

@@ -31,11 +31,16 @@ public class Job51JobService implements JobPlatformService {
 
     // 任务运行状态
     private volatile boolean isRunning = false;
+    private volatile JobProgressMessage lastProgress;
     // 停止标志
     private volatile boolean shouldStop = false;
 
     @Override
-    public void executeDelivery(Consumer<JobProgressMessage> progressCallback) {
+    public void executeDelivery(Consumer<JobProgressMessage> listener) {
+        Consumer<JobProgressMessage> progressCallback = message -> {
+            lastProgress = message;
+            listener.accept(message);
+        };
         if (isRunning) {
             progressCallback.accept(JobProgressMessage.warning(PLATFORM, "任务已在运行中"));
             return;
@@ -68,19 +73,16 @@ public class Job51JobService implements JobPlatformService {
 
             // 加载配置（统一从 job51_config 专表读取）
             Job51Config config = configService.getJob51Config();
+            if (config.getKeywords() == null || config.getKeywords().isEmpty()) {
+                progressCallback.accept(JobProgressMessage.error(PLATFORM, "请先保存搜索关键词"));
+                return;
+            }
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
 
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "开始投递任务..."));
 
             // 创建Job51实例并执行投递
             Job51.ProgressCallback job51Callback = (message, current, total) -> {
-                // 拦截特定警告：当前页未采集到任何 jobId => 视为达到投递上限，自动停止并告警
-                if (message != null && message.contains("当前页未采集到任何 jobId")) {
-                    progressCallback.accept(JobProgressMessage.warning(PLATFORM, "检测到当前页无岗位ID，疑似达到上限或页面变化，任务已停止"));
-                    // 设置停止标志，Job51 将在下一次 shouldStop() 检查时退出
-                    stopDelivery();
-                    return;
-                }
                 if (current != null && total != null) {
                     progressCallback.accept(JobProgressMessage.progress(PLATFORM, message, current, total));
                 } else {
@@ -96,10 +98,17 @@ public class Job51JobService implements JobPlatformService {
             job51.prepare();
 
             // 必须跑在 Playwright 专用线程上，否则会和后台登录监控并发操作同一条连接
-            int deliveredCount = playwrightManager.callOnPlaywright(job51::execute);
+            int deliveredCount = playwrightManager.runDelivery("51job", job51::execute);
 
-            progressCallback.accept(JobProgressMessage.success(PLATFORM,
-                String.format("投递任务完成，共投递%d个职位", deliveredCount)));
+            if (shouldStop) {
+                progressCallback.accept(JobProgressMessage.info(PLATFORM, "任务已停止，已确认 " + deliveredCount + " 个"));
+            } else if (deliveredCount == 0) {
+                progressCallback.accept(JobProgressMessage.warning(PLATFORM,
+                        "未确认任何成功投递，请检查搜索结果、登录状态和可投职位"));
+            } else {
+                progressCallback.accept(JobProgressMessage.success(PLATFORM,
+                        "任务完成，已确认 " + deliveredCount + " 个职位投递成功"));
+            }
         } catch (Exception e) {
             log.error("51job投递任务执行失败", e);
             progressCallback.accept(JobProgressMessage.error(PLATFORM, "投递失败: " + e.getMessage()));
@@ -126,6 +135,7 @@ public class Job51JobService implements JobPlatformService {
         Map<String, Object> status = new HashMap<>();
         status.put("platform", PLATFORM);
         status.put("isRunning", isRunning);
+        status.put("lastProgress", lastProgress);
         status.put("isLoggedIn", playwrightManager.isLoggedIn(PLATFORM));
         return status;
     }

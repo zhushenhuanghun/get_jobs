@@ -25,11 +25,17 @@ final class BossChatNavigator implements AutoCloseable {
     record Chat(Page page, Locator input, boolean repeat) {}
 
     private final Page origin;
+    private final boolean reuse;
     private final List<Page> popups = new ArrayList<>();
     private final Consumer<Page> popupListener = popups::add;
 
     BossChatNavigator(Page origin) {
+        this(origin, false);
+    }
+
+    BossChatNavigator(Page origin, boolean reuse) {
         this.origin = origin;
+        this.reuse = reuse;
         origin.onPopup(popupListener);
     }
 
@@ -39,6 +45,7 @@ final class BossChatNavigator implements AutoCloseable {
         long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
         String entryUrl = origin.url();
         try {
+            if (reuse) keepChatInDetailTab();
             button.click(new Locator.ClickOptions().setTimeout(Math.min(timeoutMs, 5_000)));
         } catch (PlaywrightException navigationError) {
             log.debug("点击岗位按钮时发生页面切换，继续检查聊天入口：{}", navigationError.getMessage());
@@ -101,6 +108,30 @@ final class BossChatNavigator implements AutoCloseable {
         return null;
     }
 
+    // Only redirect chat links in this disposable job document. Login and other popups keep native behavior.
+    private void keepChatInDetailTab() {
+        origin.evaluate("""
+                () => {
+                  const chat = value => {
+                    try {
+                      const url = new URL(value, location.href);
+                      return url.origin === location.origin && /^\\/web\\/geek\\/chat(?:[./]|$)/.test(url.pathname);
+                    } catch { return false; }
+                  };
+                  const open = window.open;
+                  window.open = function(url, ...args) {
+                    if (!chat(url)) return open.call(window, url, ...args);
+                    location.assign(url);
+                    return window;
+                  };
+                  document.addEventListener('click', event => {
+                    const link = event.target.closest?.('a[target]');
+                    if (link && chat(link.href)) link.target = '_self';
+                  }, true);
+                }
+                """);
+    }
+
     private Locator findConfirmation(Page page) {
         Locator greetConfirm = page.locator(GREET_CONFIRM);
         if (greetConfirm.count() == 1 && greetConfirm.isVisible()
@@ -119,7 +150,7 @@ final class BossChatNavigator implements AutoCloseable {
         origin.offPopup(popupListener);
         // 只清理由当前岗位点击产生的新窗口，不影响其他招聘平台标签页。
         for (Page popup : popups) closePage(popup);
-        closePage(origin);
+        if (!reuse) closePage(origin);
     }
 
     private void closePage(Page page) {

@@ -12,6 +12,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/zhilian/analysis/AnalysisContent'
 import PageHeader from '@/app/components/PageHeader'
 import { API_BASE } from '@/lib/api'
+import { usePlatformDelivery } from '@/lib/use-platform-delivery'
 
 interface ZhilianConfig {
   id?: number
@@ -25,8 +26,10 @@ interface ZhilianOptions { city: Option[] }
 
 export default function ZhilianPage() {
   const [isLoggedIn, setIsLoggedIn] = useState(false)
-  const [isDelivering, setIsDelivering] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
+  const { isDelivering, deliveryMessage, start, handleStopDelivery } = usePlatformDelivery(
+    'zhilian', setIsLoggedIn, setCheckingLogin
+  )
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   const [saveResult, setSaveResult] = useState<{ success: boolean; message: string } | null>(null)
@@ -154,24 +157,11 @@ export default function ZhilianPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const handleStartDelivery = async () => {
-    try {
-      setIsDelivering(true)
-      const response = await fetch(`${API_BASE}/api/zhilian/start`, { method: 'POST' })
-      const data = await response.json()
-      if (!data.success) setIsDelivering(false)
-    } catch (error) {
-      setIsDelivering(false)
-    }
+  const deliveryConfig = () => {
+    return { ...config, keywords: serializeKeywordsForDb(config.keywords) }
   }
 
-  const handleStopDelivery = async () => {
-    try {
-      const response = await fetch(`${API_BASE}/api/zhilian/stop`, { method: 'POST' })
-      const data = await response.json()
-      if (data.success) setIsDelivering(false)
-    } catch (error) {}
-  }
+  const handleStartDelivery = () => start(deliveryConfig())
 
   const triggerLogout = async () => {
     try {
@@ -200,7 +190,7 @@ export default function ZhilianPage() {
 
   const handleSaveConfig = async () => {
     try {
-      const payload = { ...config, keywords: serializeKeywordsForDb(config.keywords) }
+      const payload = deliveryConfig()
       const response = await fetch(`${API_BASE}/api/zhilian/config`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -257,6 +247,10 @@ export default function ZhilianPage() {
           </div>
         }
       />
+
+      <div role="status" className="rounded-lg border bg-card p-4 text-sm">
+        <strong>{isDelivering ? '投递中' : '未运行'}</strong> · {deliveryMessage || '正在检查任务状态…'}
+      </div>
 
       <Tabs defaultValue="config" className="w-full">
         <TabsList className="grid w-full grid-cols-2">
