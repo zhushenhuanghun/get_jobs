@@ -1,6 +1,5 @@
 package com.getjobs.worker.liepin;
 
-import com.getjobs.worker.utils.PlaywrightUtil;
 import com.getjobs.application.service.LiepinService;
 import com.getjobs.application.entity.LiepinEntity;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -8,7 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Response;
-import com.microsoft.playwright.options.WaitForSelectorState;
+import com.getjobs.worker.utils.DeliveryPage;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
@@ -38,10 +37,10 @@ public class Liepin {
         System.setProperty("log.name", "liepin");
     }
 
-    private int maxPage = 50;
+    private static final int MAX_PAGES = 50;
     private final List<String> resultList = new ArrayList<>();
     private final List<LiepinEntity> lastApiEntities = new ArrayList<>();
-    private boolean monitoringRegistered = false;
+    private final java.util.function.Consumer<Response> searchListener = this::onSearchResponse;
     @Setter
     private LiepinConfig config;
     @Getter
@@ -64,40 +63,17 @@ public class Liepin {
         this.startDate = new Date();
         this.resultList.clear();
 
-        // 监控猎聘接口请求与返回，输出被拦截的URL（精确匹配PC搜索相关接口）
-        if (page != null && !monitoringRegistered) {
-            // 请求拦截日志（仅搜索岗位接口）
-            page.onRequest(req -> {
-                try {
-                    String url = req.url();
-                    if (url != null && url.contains("com.liepin.searchfront4c.pc-search-job")
-                            && !url.contains("com.liepin.searchfront4c.pc-search-job-cond-init")) {
-                        // log.info("[拦截][请求] {}", url);
-                    }
-                } catch (Exception ignored) {}
-            });
-            page.onResponse((Response response) -> {
-                try {
-                    String url = response.url();
-                    if (url != null && response.status() == 200 &&
-                            url.contains("com.liepin.searchfront4c.pc-search-job") &&
-                            !url.contains("com.liepin.searchfront4c.pc-search-job-cond-init")) {
-                        log.info("[拦截][响应] {}", url);
-                        String contentType = null;
-                        try { contentType = response.headers().get("content-type"); } catch (Exception ignored) {}
-                        if (contentType == null || contentType.contains("application/json")) {
-                            String text = response.text();
-                            if (text != null && !text.isEmpty()) {
-                                // 尝试解析，若结构不符合则在方法内直接返回
-                                parseAndPersistLiepinData(text);
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    log.warn("监控猎聘接口响应时发生错误: {}", e.getMessage());
-                }
-            });
-            monitoringRegistered = true;
+    }
+
+    private void onSearchResponse(Response response) {
+        String url = response.url();
+        if (response.status() == 200 && url.contains("com.liepin.searchfront4c.pc-search-job")
+                && !url.contains("pc-search-job-cond-init")) {
+            try {
+                parseAndPersistLiepinData(response.text());
+            } catch (Exception error) {
+                log.warn("保存猎聘搜索结果失败", error);
+            }
         }
     }
 
@@ -109,23 +85,17 @@ public class Liepin {
             throw new IllegalStateException("Liepin.config 未设置");
         }
 
-        // 在开始执行前确保已注册接口监听
         prepare();
-
-        List<String> keywords = config.getKeywords();
-        if (keywords == null || keywords.isEmpty()) {
-            log.warn("未配置关键词，执行结束");
-            return 0;
-        }
-
-        for (String keyword : keywords) {
-            if (shouldStop()) {
-                info("收到停止指令，提前结束关键词循环");
-                break;
+        page.onResponse(searchListener);
+        try {
+            for (String keyword : config.getKeywords()) {
+                if (shouldStop()) break;
+                submit(keyword);
             }
-            submit(keyword);
+            return resultList.size();
+        } finally {
+            page.offResponse(searchListener);
         }
-        return resultList.size();
     }
 
     // ========== 解析接口JSON并保存到数据库 ==========
@@ -230,73 +200,20 @@ public class Liepin {
         // 清洗关键词：去掉前后引号与多余空白
         String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
         lastApiEntities.clear();
-        page.navigate(getSearchUrl() + "&key=" + cleanKeyword);
-        
-        // 等待分页元素加载
-        page.waitForSelector(PAGINATION_BOX, new Page.WaitForSelectorOptions().setTimeout(10000));
-        Locator paginationBox = page.locator(PAGINATION_BOX);
-        Locator lis = paginationBox.locator("li");
-        setMaxPage(lis);
-        
-        for (int i = 0; i < maxPage; i++) {
-            if (shouldStop()) {
-                info("收到停止指令，结束分页循环");
-                return;
-            }
-            try {
-                // 尝试关闭订阅弹窗
-                Locator closeBtn = page.locator(SUBSCRIBE_CLOSE_BTN);
-                if (closeBtn.count() > 0) {
-                    closeBtn.click();
-                }
-            } catch (Exception ignored) {
-            }
-            
-        // 等待岗位卡片挂载（不要求可见，避免因遮挡造成超时）
-        page.waitForSelector(
-            JOB_CARDS,
-            new Page.WaitForSelectorOptions()
-                .setState(WaitForSelectorState.ATTACHED)
-                .setTimeout(15000)
-        );
-            // 接口响应在卡片渲染前就已到达并被 onResponse 处理，这里不能再等 30 秒默认超时，
-            // 否则每页白白卡住半分钟。lastApiEntities 为空时才短暂等一下。
-            if (lastApiEntities.isEmpty()) {
-                try {
-                    page.waitForResponse(r -> {
-                        try {
-                            String u = r.url();
-                            return u != null && u.contains("com.liepin.searchfront4c.pc-search-job") && r.status() == 200;
-                        } catch (Exception ignored) { return false; }
-                    }, new Page.WaitForResponseOptions().setTimeout(3000), () -> {});
-                } catch (Exception ignored) {}
-            }
-            info(String.format("正在投递【%s】第【%d】页...", cleanKeyword, i + 1));
+        page.navigate(getSearchUrl() + "&key=" + DeliveryPage.encode(cleanKeyword),
+                new Page.NavigateOptions().setWaitUntil(com.microsoft.playwright.options.WaitUntilState.DOMCONTENTLOADED));
+        Locator cards = page.locator(JOB_CARDS);
+        for (int i = 1; i <= MAX_PAGES && !shouldStop(); i++) {
+            if (!DeliveryPage.awaitResults(page, cards)) return;
+            Locator close = page.locator(SUBSCRIBE_CLOSE_BTN).first();
+            if (close.isVisible()) close.click(new Locator.ClickOptions().setTimeout(2000));
+            info("猎聘正在处理第 " + i + " 页，已确认 " + resultList.size() + " 个聊天");
             submitJob();
-            info(String.format("已投递第【%d】页所有的岗位...", i + 1));
-            
-            // 查找下一页按钮（AntD v5 结构）
-            paginationBox = page.locator(PAGINATION_BOX);
-            Locator nextLi = paginationBox.locator(NEXT_PAGE);
-            if (nextLi.count() > 0) {
-                String cls = nextLi.first().getAttribute("class");
-                boolean disabled = cls != null && cls.contains("ant-pagination-disabled");
-                if (!disabled) {
-                    lastApiEntities.clear(); // 下一页接口数据到达前不要沿用上一页的
-                    Locator btn = nextLi.first().locator("button.ant-pagination-item-link");
-                    if (btn.count() > 0) {
-                        btn.first().click();
-                    } else {
-                        nextLi.first().click();
-                    }
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
+            if (shouldStop() || i == MAX_PAGES) break;
+            lastApiEntities.clear();
+            Locator next = page.locator(NEXT_PAGE).first();
+            if (!DeliveryPage.advance(page, next, cards.locator("[class*='jobTitleBox'], .job-title"))) break;
         }
-        info(String.format("【%s】关键词投递完成！", cleanKeyword));
     }
 
     private String getSearchUrl() {
@@ -314,25 +231,10 @@ public class Liepin {
         return sb.toString();
     }
 
-    private void setMaxPage(Locator lis) {
-        try {
-            int count = lis.count();
-            if (count >= 2) {
-                String pageText = lis.nth(count - 2).textContent();
-                int page = Integer.parseInt(pageText);
-                if (page > 1) {
-                    maxPage = page;
-                }
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
     private void submitJob() {
         // 获取hr数量
         Locator jobCards = page.locator(JOB_CARDS);
         int count = jobCards.count();
-        StringBuilder sb = new StringBuilder();
         for (int i = 0; i < count; i++) {
             if (shouldStop()) {
                 info("收到停止指令，结束卡片遍历");
@@ -503,12 +405,9 @@ public class Liepin {
             }
             
             // 提取 jobId（用于更新投递状态）
-            Long jobIdForUpdate = null;
-            if (i < lastApiEntities.size()) {
+            Long jobIdForUpdate = extractJobIdFromCard(currentJobCard);
+            if (jobIdForUpdate == null && i < lastApiEntities.size()) {
                 jobIdForUpdate = lastApiEntities.get(i).getJobId();
-            }
-            if (jobIdForUpdate == null) {
-                jobIdForUpdate = extractJobIdFromCard(currentJobCard);
             }
 
             // 检查按钮文本并点击
@@ -543,38 +442,24 @@ public class Liepin {
                         log.warn("鼠标微调失败，直接点击按钮: {}", moveError.getMessage());
                     }
                     
-                    button.click();
-                    // PlaywrightUtil.sleep(1); // 等待点击响应
-                    
-                    // 猎聘会自动发送打招呼语，所以我们只需要关闭聊天窗口
-                    try {
-                        // 等待聊天界面加载
-                        page.waitForSelector(CHAT_HEADER, new Page.WaitForSelectorOptions().setTimeout(3000));
-                        
-                        // 直接关闭聊天窗口
-                        Locator close = page.locator(CHAT_CLOSE);
-                        if (close.count() > 0) {
-                            PlaywrightUtil.sleep(1);
-                            close.click();
-                        }
-                        
-                        resultList.add(sb.append("【").append(companyName).append(" ").append(jobName).append(" ").append(salary).append(" ").append(recruiterName).append(" ").append("】").toString());
-                        sb.setLength(0);
-                        // 点击成功后标记为已投递
-                        if (jobIdForUpdate != null) {
-                            liepinService.markDelivered(jobIdForUpdate);
-                        }
-                        
-                    } catch (Exception e) {
-                        log.warn("关闭聊天窗口失败，但投递可能已成功: {}", e.getMessage());
-                        // 即使关闭失败，也认为投递成功
-                        resultList.add(sb.append("【").append(companyName).append(" ").append(jobName).append(" ").append(salary).append(" ").append(recruiterName).append(" ").append("】").toString());
-                        sb.setLength(0);
-                        if (jobIdForUpdate != null) {
-                            liepinService.markDelivered(jobIdForUpdate);
-                        }
+                    if (shouldStop()) return;
+                    DeliveryPage.checkAccess(page);
+                    if (page.locator(CHAT_HEADER).first().isVisible()) {
+                        throw new IllegalStateException("已有聊天窗口未关闭，请关闭后再试");
                     }
-                    
+                    button.click(new Locator.ClickOptions().setTimeout(5000));
+                    try {
+                        page.waitForSelector(CHAT_HEADER, new Page.WaitForSelectorOptions().setTimeout(6000));
+                    } catch (com.microsoft.playwright.TimeoutError timeout) {
+                        DeliveryPage.checkAccess(page);
+                        throw new IllegalStateException("未确认猎聘聊天已打开，请检查登录或验证提示", timeout);
+                    }
+                    resultList.add(companyName + " " + jobName);
+                    if (jobIdForUpdate != null) liepinService.markDelivered(jobIdForUpdate);
+                    Locator close = page.locator(CHAT_CLOSE).first();
+                    if (close.isVisible()) close.click(new Locator.ClickOptions().setTimeout(3000));
+                } catch (IllegalStateException error) {
+                    throw error;
                 } catch (Exception e) {
                     log.error("点击按钮失败: {}", e.getMessage());
                 }

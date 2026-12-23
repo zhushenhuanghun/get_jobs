@@ -12,6 +12,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/liepin/analysis/AnalysisContent'
 import PageHeader from '@/app/components/PageHeader'
 import { API_BASE } from '@/lib/api'
+import { usePlatformDelivery } from '@/lib/use-platform-delivery'
 
 interface LiepinConfig {
   id?: number
@@ -45,8 +46,10 @@ export default function LiepinPage() {
   const [saveResult, setSaveResult] = useState<{ success: boolean; message: string } | null>(null)
   const [isCustomCity, setIsCustomCity] = useState(false) // 是否手动输入城市
   const [isLoggedIn, setIsLoggedIn] = useState(false)
-  const [isDelivering, setIsDelivering] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
+  const { isDelivering, deliveryMessage, start, handleStopDelivery } = usePlatformDelivery(
+    'liepin', setIsLoggedIn, setCheckingLogin
+  )
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showLogoutResultDialog, setShowLogoutResultDialog] = useState(false)
   const [logoutResult, setLogoutResult] = useState<{ success: boolean; message: string } | null>(null)
@@ -162,7 +165,7 @@ export default function LiepinPage() {
 
   const handleSave = async () => {
     try {
-      const payload = { ...config, keywords: serializeKeywordsForDb(config.keywords) }
+      const payload = deliveryConfig()
       const response = await fetch(`${API_BASE}/api/liepin/config`, {
         method: 'PUT',
         headers: {
@@ -194,47 +197,11 @@ export default function LiepinPage() {
     }
   }
 
-  const handleStartDelivery = async () => {
-    try {
-      setIsDelivering(true)
-      const response = await fetch(`${API_BASE}/api/liepin/start`, {
-        method: 'POST',
-      })
-      const data = await response.json()
-
-      if (data.success) {
-        // 启动成功：不弹框
-      } else {
-        // 启动失败：不弹框
-        console.warn('启动失败：', data.message)
-        setIsDelivering(false)
-      }
-    } catch (error) {
-      console.error('Failed to start delivery:', error)
-      // 启动失败：不弹框
-      setIsDelivering(false)
-    }
+  const deliveryConfig = () => {
+    return { ...config, keywords: serializeKeywordsForDb(config.keywords) }
   }
 
-  const handleStopDelivery = async () => {
-    try {
-      const response = await fetch(`${API_BASE}/api/liepin/stop`, {
-        method: 'POST',
-      })
-      const data = await response.json()
-
-      if (data.success) {
-        // 停止成功：不弹框
-        setIsDelivering(false)
-      } else {
-        // 停止失败：不弹框
-        console.warn('停止失败：', data.message)
-      }
-    } catch (error) {
-      console.error('Failed to stop delivery:', error)
-      // 停止失败：不弹框
-    }
-  }
+  const handleStartDelivery = () => start(deliveryConfig())
 
   const triggerLogout = async () => {
     try {
@@ -242,7 +209,6 @@ export default function LiepinPage() {
       const data = await response.json()
       if (data.success) {
         setIsLoggedIn(false)
-        setIsDelivering(false)
         console.info('已退出登录，数据库Cookie已置空')
         setLogoutResult({ success: true, message: '已退出登录，Cookie已清空。' })
         setShowLogoutResultDialog(true)
@@ -298,6 +264,10 @@ export default function LiepinPage() {
           </div>
         }
       />
+
+      <div role="status" className="rounded-lg border bg-card p-4 text-sm">
+        <strong>{isDelivering ? '投递中' : '未运行'}</strong> · {deliveryMessage || '正在检查任务状态…'}
+      </div>
 
       <Tabs defaultValue="config" className="w-full">
         <TabsList className="grid w-full grid-cols-2">

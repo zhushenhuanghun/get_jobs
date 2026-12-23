@@ -153,8 +153,7 @@ fun resolveNodePath(): String? = findOnPath("node")?.absolutePath
 // 前端（管理页面）构建
 //
 // 管理页面是 front/ 这个 Next.js 工程静态导出的产物，落在 src/main/resources/dist。
-// 那个目录在 .gitignore 里，clone 下来没有；不构建的话启动日志会打
-// "未找到可用的管理页面，跳过自动打开浏览器"，浏览器也不会弹出来。
+// 有些分支带着旧的 dist，不能只凭 index.html 存在就跳过新页面构建。
 //
 // 注意不能用 `pnpm run build:prod`：pnpm 跑脚本前会做依赖检查，而本项目的
 // sharp / unrs-resolver 构建脚本被 pnpm 默认忽略，检查会以退出码 1 结束，
@@ -165,18 +164,20 @@ val frontendDistDir = layout.projectDirectory.dir("src/main/resources/dist").asF
 
 val buildFrontend = tasks.register("buildFrontend") {
     group = "frontend"
-    description = "构建 Next.js 管理页面并复制到 src/main/resources/dist（已存在则跳过，-PrebuildFrontend 强制重建）"
+    description = "按前端源码变化构建管理页面，-PrebuildFrontend 强制重建"
 
     val forceRebuild = providers.gradleProperty("rebuildFrontend").isPresent
+    inputs.files(fileTree(frontendDir) {
+        include("app/**", "components/**", "lib/**", "public/**", "scripts/**", "styles/**",
+            "*.config.*", "package.json", "pnpm-lock.yaml", "tsconfig.json")
+    })
+    outputs.dir(frontendDistDir)
+    outputs.upToDateWhen { !forceRebuild && File(frontendDistDir, "index.html").isFile }
 
     onlyIf {
         when {
             !frontendDir.isDirectory -> {
                 logger.lifecycle("没有 front 目录，跳过前端构建")
-                false
-            }
-            !forceRebuild && File(frontendDistDir, "index.html").isFile -> {
-                logger.lifecycle("管理页面已存在，跳过前端构建（需要重建请加 -PrebuildFrontend）")
                 false
             }
             else -> true
